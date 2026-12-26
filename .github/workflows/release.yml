@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -133,8 +133,9 @@ jobs:
           git add package.json package-lock.json extension/public/manifest.json
           git commit -m "Release ${TAG_NAME}"
           git push --force-with-lease origin "$BRANCH"
-          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then
-            gh pr create --base "$GITHUB_REF_NAME" --head "$BRANCH" --title "Release ${TAG_NAME}" \
+          OPEN_PRS="$(gh pr list --base master --head "$BRANCH" --state open --json number --jq length)"
+          if [ "$OPEN_PRS" = "0" ]; then
+            gh pr create --base master --head "$BRANCH" --title "Release ${TAG_NAME}" \
               --body "Merging this publishes AtsuSync ${TAG_NAME}. Close it to cancel the release."
           fi
 
