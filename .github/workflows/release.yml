@@ -1,6 +1,11 @@
 name: Release
 
+# Starting this by hand opens a pull request with the new version number.
+# Merging that pull request builds and publishes the release.
 on:
+  pull_request:
+    types: [closed]
+    branches: [master]
   workflow_dispatch:
     inputs:
       bump:
@@ -24,11 +29,15 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  prepare:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -109,6 +118,78 @@ jobs:
       - name: Build extension
         run: npm run build
 
+      - name: Open release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          BRANCH="release/${TAG_NAME}"
+          if [ "$PRERELEASE" = "true" ]; then
+            BRANCH="prerelease/${TAG_NAME}"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add package.json package-lock.json extension/public/manifest.json
+          git commit -m "Release ${TAG_NAME}"
+          git push --force-with-lease origin "$BRANCH"
+          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = "0" ]; then
+            gh pr create --base "$GITHUB_REF_NAME" --head "$BRANCH" --title "Release ${TAG_NAME}" \
+              --body "Merging this publishes AtsuSync ${TAG_NAME}. Close it to cancel the release."
+          fi
+
+  publish:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'release/v') || startsWith(github.head_ref, 'prerelease/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout merged release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Read version
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          TAG_NAME="v$(node -p 'require("./package.json").version')"
+          if [ "${HEAD_REF#*/}" != "$TAG_NAME" ]; then
+            echo "Branch $HEAD_REF does not match version $TAG_NAME in package.json"
+            exit 1
+          fi
+          echo "TAG_NAME=$TAG_NAME" >> "$GITHUB_ENV"
+
+      - name: Ensure tag does not already exist
+        run: |
+          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Tag $TAG_NAME already exists!"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build extension
+        run: npm run build
+
       - name: Package release archive
         run: |
           chmod +x setup.sh setup.command scripts/*.sh
@@ -127,22 +208,13 @@ jobs:
           unzip -l "$ARCHIVE" | grep "extension/dist/manifest.json"
           echo "ARCHIVE_PATH=$ARCHIVE" >> "$GITHUB_ENV"
 
-      - name: Commit version bump and push tag
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json package-lock.json extension/public/manifest.json
-          git commit -m "Release ${TAG_NAME}"
-          git tag "${TAG_NAME}"
-          git push origin HEAD --tags
-
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          PRERELEASE: ${{ inputs.prerelease }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          ARGS=("${TAG_NAME}" "${ARCHIVE_PATH}" "--title" "AtsuSync ${TAG_NAME}" "--generate-notes")
-          if [ "$PRERELEASE" = "true" ]; then
+          ARGS=("${TAG_NAME}" "${ARCHIVE_PATH}" "--target" "$(git rev-parse HEAD)" "--title" "AtsuSync ${TAG_NAME}" "--generate-notes")
+          if [[ "$HEAD_REF" == prerelease/* ]]; then
             ARGS+=("--prerelease")
           fi
           gh release create "${ARGS[@]}"
